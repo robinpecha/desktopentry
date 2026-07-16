@@ -68,6 +68,7 @@ fn run_tiers(spec: &MatchSpec, dry_run: bool) -> FocusAttempt {
 		return FocusAttempt::Unavailable("dry-run requires the Window Calls extension".to_owned());
 	}
 	match activate_by_title_tier(&connection, spec) {
+		Ok(FocusAttempt::Unavailable(reason)) => log::debug!("gnome: {reason}"),
 		Ok(attempt) => return attempt,
 		Err(error) => {
 			log::debug!("gnome: Activate Window By Title extension unavailable: {error}");
@@ -234,10 +235,13 @@ fn activate_by_title_tier(connection: &Connection, spec: &MatchSpec) -> zbus::Re
 			}
 		}
 	}
-	log::info!(
-		"gnome: Activate Window By Title found no window; note its wm-class matching is exact and case-sensitive, so substring or case-insensitive class matches are impossible on this tier"
-	);
-	Ok(FocusAttempt::NoMatch)
+	// An exact, case-sensitive miss is ambiguous (a window whose class differs
+	// only in case would be invisible here), so let later tiers try instead of
+	// authoritatively reporting NoMatch and triggering a duplicate launch.
+	Ok(FocusAttempt::Unavailable(
+		"Activate Window By Title found no exact wm-class match (its matching is exact and case-sensitive)"
+			.to_owned(),
+	))
 }
 
 /// Tier 3: extension-free `org.freedesktop.Application` activation. Only apps

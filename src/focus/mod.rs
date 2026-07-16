@@ -100,6 +100,12 @@ pub fn focus_window(spec: &MatchSpec, dry_run: bool) -> FocusAttempt {
 			}
 			FocusAttempt::NoMatch => {
 				log::debug!("focus backend {name}: no matching window");
+				// A prior backend failed mid-activation, so a window likely
+				// exists that this (possibly less capable) backend cannot see —
+				// report the failure instead of triggering a duplicate launch.
+				if !failures.is_empty() {
+					break;
+				}
 				return FocusAttempt::NoMatch;
 			}
 			FocusAttempt::Unavailable(reason) => {

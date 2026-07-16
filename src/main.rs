@@ -140,37 +140,67 @@ impl Action for FocusOrLaunchAction {
 	}
 
 	async fn key_up(&self, instance: &Instance, settings: &Self::Settings) -> OpenActionResult<()> {
-		let Some(app_path) = settings.app.as_deref().filter(|s| !s.is_empty()) else {
+		use std::sync::atomic::{AtomicBool, Ordering};
+
+		let Some(app_path) = settings.app.clone().filter(|s| !s.is_empty()) else {
 			return instance.show_alert().await;
 		};
 
-		let spec = settings.match_spec(app_path);
-		let attempt = tokio::task::spawn_blocking(move || focus::focus_window(&spec, false))
+		// One attempt at a time: a second press while a slow compositor is still
+		// being queried would race the first (and double-cycle).
+		static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+		if IN_FLIGHT.swap(true, Ordering::AcqRel) {
+			log::debug!("Focus attempt already in flight; ignoring key press");
+			return Ok(());
+		}
+
+		// Run detached so a slow backend cannot stall the plugin's serial event
+		// loop; desktop-entry parsing, backend IPC and launching are all blocking,
+		// so they run on the blocking pool.
+		let Some(instance) = get_instance(instance.instance_id.clone()).await else {
+			IN_FLIGHT.store(false, Ordering::Release);
+			return Ok(());
+		};
+		let settings = settings.clone();
+		tokio::spawn(async move {
+			let attempt = tokio::task::spawn_blocking(move || {
+				let spec = settings.match_spec(&app_path);
+				let attempt = focus::focus_window(&spec, false);
+				match &attempt {
+					FocusAttempt::NoMatch => {
+						log::info!("No matching window; launching app");
+						launch_app(settings.app.as_deref(), settings.args.as_deref());
+					}
+					FocusAttempt::Unavailable(reason) => {
+						log::warn!("No usable focus backend ({reason}); launching app");
+						launch_app(settings.app.as_deref(), settings.args.as_deref());
+					}
+					_ => {}
+				}
+				attempt
+			})
 			.await
 			.unwrap_or_else(|e| FocusAttempt::Failed(format!("focus task panicked: {e}")));
+			IN_FLIGHT.store(false, Ordering::Release);
 
-		match attempt {
-			FocusAttempt::Focused(description) => {
-				log::info!("Focused existing window: {description}");
-				instance.show_ok().await
+			let feedback = match attempt {
+				FocusAttempt::Focused(description) => {
+					log::info!("Focused existing window: {description}");
+					instance.show_ok().await
+				}
+				FocusAttempt::Failed(reason) => {
+					// The window most likely exists but could not be activated;
+					// launching another instance would make things worse.
+					log::error!("Focusing failed: {reason}");
+					instance.show_alert().await
+				}
+				_ => instance.show_ok().await,
+			};
+			if let Err(error) = feedback {
+				log::warn!("Failed to send key feedback: {error}");
 			}
-			FocusAttempt::NoMatch => {
-				log::info!("No matching window; launching app");
-				launch_app(settings.app.as_deref(), settings.args.as_deref());
-				instance.show_ok().await
-			}
-			FocusAttempt::Unavailable(reason) => {
-				log::warn!("No usable focus backend ({reason}); launching app");
-				launch_app(settings.app.as_deref(), settings.args.as_deref());
-				instance.show_ok().await
-			}
-			FocusAttempt::Failed(reason) => {
-				// The window most likely exists but could not be activated;
-				// launching another instance would make things worse.
-				log::error!("Focusing failed: {reason}");
-				instance.show_alert().await
-			}
-		}
+		});
+		Ok(())
 	}
 
 	async fn dial_up(
