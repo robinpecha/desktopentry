@@ -12,3 +12,12 @@ freedesktop-desktop-entry = "0.8"
 tux-icons = "0.4"
 log = "0.4"
 simplelog = "0.12"
+
+# focus-or-launch backends
+x11rb = "0.13"
+zbus = "5"
+swayipc = "4"
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+cosmic-protocols = "0.2"

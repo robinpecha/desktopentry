@@ -8,6 +8,11 @@ use openaction::*;
 use serde::{Deserialize, Serialize};
 use tux_icons::icon_fetcher::IconFetcher;
 
+mod focus;
+
+use focus::FocusAttempt;
+use focus::matching;
+
 fn is_flatpak() -> bool {
 	use std::env::var;
 	var("FLATPAK_ID").is_ok()
@@ -52,7 +57,15 @@ impl Action for LaunchAppAction {
 		instance: &Instance,
 		settings: &Self::Settings,
 	) -> OpenActionResult<()> {
-		update_icon(instance, settings).await
+		update_icon(instance, settings.app.as_deref()).await
+	}
+
+	async fn property_inspector_did_appear(
+		&self,
+		instance: &Instance,
+		_settings: &Self::Settings,
+	) -> OpenActionResult<()> {
+		send_apps_to_pi(instance).await
 	}
 
 	async fn key_up(&self, instance: &Instance, settings: &Self::Settings) -> OpenActionResult<()> {
@@ -70,10 +83,107 @@ impl Action for LaunchAppAction {
 	}
 }
 
-async fn update_icon(instance: &Instance, settings: &LaunchAppSettings) -> OpenActionResult<()> {
-	let icon = settings
-		.app
-		.as_deref()
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct FocusOrLaunchSettings {
+	pub app: Option<String>,
+	pub args: Option<String>,
+	/// Manual window match override (class/app id, or title in "title" mode).
+	pub window_match: Option<String>,
+	/// "auto" (default), "class" (exact class only) or "title" (also match titles).
+	pub match_mode: Option<String>,
+	/// Cycle through an app's windows on repeated presses (default true).
+	pub cycle_windows: Option<bool>,
+}
+
+impl FocusOrLaunchSettings {
+	fn match_spec(&self, app_path: &str) -> matching::MatchSpec {
+		matching::build_spec(
+			app_path,
+			self.window_match.as_deref(),
+			self.match_mode.as_deref().unwrap_or("auto"),
+			self.cycle_windows.unwrap_or(true),
+		)
+	}
+}
+
+pub struct FocusOrLaunchAction;
+
+#[async_trait]
+impl Action for FocusOrLaunchAction {
+	const UUID: ActionUuid = "me.amankhanna.oadesktopentry.focusorlaunch";
+	type Settings = FocusOrLaunchSettings;
+
+	async fn will_appear(
+		&self,
+		instance: &Instance,
+		settings: &Self::Settings,
+	) -> OpenActionResult<()> {
+		send_apps_to_pi(instance).await?;
+		update_icon(instance, settings.app.as_deref()).await
+	}
+
+	async fn did_receive_settings(
+		&self,
+		instance: &Instance,
+		settings: &Self::Settings,
+	) -> OpenActionResult<()> {
+		update_icon(instance, settings.app.as_deref()).await
+	}
+
+	async fn property_inspector_did_appear(
+		&self,
+		instance: &Instance,
+		_settings: &Self::Settings,
+	) -> OpenActionResult<()> {
+		send_apps_to_pi(instance).await
+	}
+
+	async fn key_up(&self, instance: &Instance, settings: &Self::Settings) -> OpenActionResult<()> {
+		let Some(app_path) = settings.app.as_deref().filter(|s| !s.is_empty()) else {
+			return instance.show_alert().await;
+		};
+
+		let spec = settings.match_spec(app_path);
+		let attempt = tokio::task::spawn_blocking(move || focus::focus_window(&spec, false))
+			.await
+			.unwrap_or_else(|e| FocusAttempt::Failed(format!("focus task panicked: {e}")));
+
+		match attempt {
+			FocusAttempt::Focused(description) => {
+				log::info!("Focused existing window: {description}");
+				instance.show_ok().await
+			}
+			FocusAttempt::NoMatch => {
+				log::info!("No matching window; launching app");
+				launch_app(settings.app.as_deref(), settings.args.as_deref());
+				instance.show_ok().await
+			}
+			FocusAttempt::Unavailable(reason) => {
+				log::warn!("No usable focus backend ({reason}); launching app");
+				launch_app(settings.app.as_deref(), settings.args.as_deref());
+				instance.show_ok().await
+			}
+			FocusAttempt::Failed(reason) => {
+				// The window most likely exists but could not be activated;
+				// launching another instance would make things worse.
+				log::error!("Focusing failed: {reason}");
+				instance.show_alert().await
+			}
+		}
+	}
+
+	async fn dial_up(
+		&self,
+		instance: &Instance,
+		settings: &Self::Settings,
+	) -> OpenActionResult<()> {
+		self.key_up(instance, settings).await
+	}
+}
+
+async fn update_icon(instance: &Instance, app: Option<&str>) -> OpenActionResult<()> {
+	let icon = app
 		.filter(|s| !s.is_empty())
 		.and_then(|path| IconFetcher::new().get_icon_path_from_desktop(path))
 		.and_then(|path| icon_to_base64(&path))
@@ -234,7 +344,102 @@ async fn main() -> OpenActionResult<()> {
 		}
 	}
 
-	register_action(LaunchAppAction).await;
+	let args: Vec<String> = std::env::args().collect();
+	if args.get(1).map(String::as_str) == Some("focus-test") {
+		focus_test(&args[2..]);
+		return Ok(());
+	}
 
-	run(std::env::args().collect()).await
+	register_action(LaunchAppAction).await;
+	register_action(FocusOrLaunchAction).await;
+
+	run(args).await
+}
+
+/// Hidden CLI mode for testing the focus backends without Stream Deck hardware:
+/// `oadesktopentry focus-test [--match S] [--mode auto|class|title] [--no-cycle]
+///  [--dry-run] [--launch] <desktop-file-or-name>`.
+/// Exit codes: 0 focused, 2 no match, 3 no usable backend, 4 activation failed.
+fn focus_test(args: &[String]) {
+	let mut window_match: Option<String> = None;
+	let mut mode = "auto".to_owned();
+	let mut cycle = true;
+	let mut dry_run = false;
+	let mut allow_launch = false;
+	let mut target: Option<String> = None;
+
+	let mut iter = args.iter();
+	while let Some(arg) = iter.next() {
+		match arg.as_str() {
+			"--match" => window_match = iter.next().cloned(),
+			"--mode" => mode = iter.next().cloned().unwrap_or(mode),
+			"--no-cycle" => cycle = false,
+			"--dry-run" => dry_run = true,
+			"--launch" => allow_launch = true,
+			other if !other.starts_with('-') => target = Some(other.to_owned()),
+			other => {
+				eprintln!("unknown flag: {other}");
+				std::process::exit(64);
+			}
+		}
+	}
+
+	let Some(target) = target else {
+		eprintln!(
+			"usage: focus-test [--match S] [--mode auto|class|title] [--no-cycle] [--dry-run] [--launch] <desktop-file-or-name>"
+		);
+		std::process::exit(64);
+	};
+
+	// Resolve the target to a desktop file if possible; otherwise treat it as a raw match string.
+	let app_path = if Path::new(&target).is_file() {
+		Some(target.clone())
+	} else {
+		get_installed_apps()
+			.into_iter()
+			.find(|app| {
+				app.name.eq_ignore_ascii_case(&target)
+					|| Path::new(&app.path)
+						.file_stem()
+						.and_then(|s| s.to_str())
+						.is_some_and(|stem| stem.eq_ignore_ascii_case(&target))
+			})
+			.map(|app| app.path)
+	};
+
+	let spec = match &app_path {
+		Some(path) => {
+			println!("desktop entry: {path}");
+			matching::build_spec(path, window_match.as_deref(), &mode, cycle)
+		}
+		None => {
+			println!("no desktop entry found for \"{target}\"; using it as a raw match string");
+			matching::build_spec("", Some(window_match.as_deref().unwrap_or(&target)), &mode, cycle)
+		}
+	};
+	println!("match candidates: {:?}", spec.candidates);
+
+	match focus::focus_window(&spec, dry_run) {
+		FocusAttempt::Focused(description) => {
+			println!("FOCUSED {description}");
+		}
+		FocusAttempt::NoMatch => {
+			println!("NO MATCH — would launch");
+			if allow_launch {
+				if let Some(path) = &app_path {
+					launch_app(Some(path), None);
+					println!("launched {path}");
+				}
+			}
+			std::process::exit(2);
+		}
+		FocusAttempt::Unavailable(reason) => {
+			println!("NO BACKEND: {reason}");
+			std::process::exit(3);
+		}
+		FocusAttempt::Failed(reason) => {
+			println!("FAILED: {reason}");
+			std::process::exit(4);
+		}
+	}
 }
