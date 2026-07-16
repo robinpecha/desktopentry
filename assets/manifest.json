@@ -1,7 +1,7 @@
 {
 	"Name": "Linux App Launcher",
 	"Author": "nekename",
-	"Version": "1.0.2",
+	"Version": "1.1.0",
 	"Category": "App Launcher",
 	"Icon": "icon",
 	"OS": [{ "Platform": "linux" }],
@@ -23,6 +23,15 @@
 			"Tooltip": "Launch an application",
 			"Controllers": ["Keypad", "Encoder"],
 			"PropertyInspectorPath": "pi/launchapp.html",
+			"States": [{ "Image": "actionDefaultImage" }]
+		},
+		{
+			"UUID": "me.amankhanna.oadesktopentry.focusorlaunch",
+			"Name": "Focus or Launch",
+			"Icon": "icon",
+			"Tooltip": "Focus the application's window if it is running, otherwise launch it",
+			"Controllers": ["Keypad", "Encoder"],
+			"PropertyInspectorPath": "pi/focusorlaunch.html",
 			"States": [{ "Image": "actionDefaultImage" }]
 		}
 	]
