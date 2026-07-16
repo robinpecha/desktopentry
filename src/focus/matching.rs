@@ -208,9 +208,7 @@ pub fn pick(windows: &[TopWindow], spec: &MatchSpec) -> Option<usize> {
 
 	let scores: Vec<u32> = windows.iter().map(score_of).collect();
 	let best = scores.iter().copied().min().filter(|&s| s != NO_SCORE)?;
-	let matches: Vec<usize> = (0..windows.len())
-		.filter(|&i| scores[i] == best)
-		.collect();
+	let matches: Vec<usize> = (0..windows.len()).filter(|&i| scores[i] == best).collect();
 
 	if spec.cycle && matches.len() > 1 {
 		if let Some(position) = matches.iter().position(|&i| windows[i].focused) {
@@ -269,7 +267,10 @@ mod tests {
 			exec_candidates("env GDK_BACKEND=x11 /opt/app/bin/myapp --flag"),
 			vec!["myapp"]
 		);
-		assert_eq!(exec_candidates("QT_QPA_PLATFORM=xcb kdenlive %f"), vec!["kdenlive"]);
+		assert_eq!(
+			exec_candidates("QT_QPA_PLATFORM=xcb kdenlive %f"),
+			vec!["kdenlive"]
+		);
 	}
 
 	#[test]

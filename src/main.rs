@@ -414,7 +414,12 @@ fn focus_test(args: &[String]) {
 		}
 		None => {
 			println!("no desktop entry found for \"{target}\"; using it as a raw match string");
-			matching::build_spec("", Some(window_match.as_deref().unwrap_or(&target)), &mode, cycle)
+			matching::build_spec(
+				"",
+				Some(window_match.as_deref().unwrap_or(&target)),
+				&mode,
+				cycle,
+			)
 		}
 	};
 	println!("match candidates: {:?}", spec.candidates);
