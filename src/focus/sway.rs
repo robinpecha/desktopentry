@@ -43,13 +43,13 @@ fn connect() -> Result<(Connection, DeadlineSocket), String> {
 		.iter()
 		.find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
 		.ok_or_else(|| "SWAYSOCK is not set".to_owned())?;
-	let stream =
-		UnixStream::connect(&path).map_err(|e| format!("cannot connect to {path}: {e}"))?;
+	let deadline = Instant::now() + IPC_BUDGET;
+	let stream = super::connect_unix_with_deadline(std::path::Path::new(&path), deadline)?;
 	let socket = DeadlineSocket {
 		stream: stream
 			.try_clone()
 			.map_err(|e| format!("cannot clone socket: {e}"))?,
-		deadline: Instant::now() + IPC_BUDGET,
+		deadline,
 	};
 	Ok((Connection::from(stream), socket))
 }
@@ -62,6 +62,7 @@ fn view_of(node: &Node) -> Option<TopWindow> {
 		return None;
 	}
 	Some(TopWindow {
+		stable_key: node.id as u64,
 		app_id: node
 			.app_id
 			.clone()
@@ -114,12 +115,15 @@ pub fn try_focus(spec: &MatchSpec, dry_run: bool) -> FocusAttempt {
 		Err(reason) => return FocusAttempt::Unavailable(reason),
 	};
 
+	// Post-connect failures are Failed, not Unavailable: the compositor is
+	// there but unhealthy, so "no window" cannot be concluded and launching
+	// a duplicate would be wrong.
 	if let Err(reason) = socket.rearm() {
-		return FocusAttempt::Unavailable(reason);
+		return FocusAttempt::Failed(reason);
 	}
 	let tree = match connection.get_tree() {
 		Ok(tree) => tree,
-		Err(e) => return FocusAttempt::Unavailable(format!("GET_TREE failed: {e}")),
+		Err(e) => return FocusAttempt::Failed(format!("GET_TREE failed: {e}")),
 	};
 
 	let mut windows: Vec<TopWindow> = Vec::new();

@@ -6,7 +6,6 @@
 //! syntax differs between the two — probe with `status` and branch.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -58,8 +57,8 @@ fn remaining(deadline: Instant) -> Result<Duration, IpcError> {
 /// Send one request on a fresh connection and read the reply to EOF,
 /// never blocking past `deadline`.
 fn request(socket: &Path, payload: &str, deadline: Instant) -> Result<String, IpcError> {
-	let mut stream = UnixStream::connect(socket)
-		.map_err(|e| IpcError::Connect(format!("connect {}: {e}", socket.display())))?;
+	let mut stream =
+		super::connect_unix_with_deadline(socket, deadline).map_err(IpcError::Connect)?;
 
 	stream
 		.set_write_timeout(Some(remaining(deadline)?))
@@ -119,9 +118,42 @@ fn valid_address(address: &str) -> bool {
 		.is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Stable per-window key for cycling: the client address is a pointer value,
+/// so the hex digits themselves are the identity.
+fn address_key(address: &str) -> u64 {
+	let hex = address.strip_prefix("0x").unwrap_or(address);
+	u64::from_str_radix(hex, 16).unwrap_or_else(|_| {
+		use std::hash::{Hash, Hasher};
+		let mut hasher = std::collections::hash_map::DefaultHasher::new();
+		address.hash(&mut hasher);
+		hasher.finish()
+	})
+}
+
+/// Extract the focused window's address from `j/activewindow` (an empty JSON
+/// object when nothing is focused).
+fn active_window_address(json: &str) -> Option<String> {
+	#[derive(Default, Deserialize)]
+	#[serde(default)]
+	struct ActiveWindow {
+		address: String,
+	}
+	let active: ActiveWindow = serde_json::from_str(json).ok()?;
+	if valid_address(&active.address) {
+		Some(active.address)
+	} else {
+		None
+	}
+}
+
 /// Parse `j/clients` output into `(window, address)` pairs, most recently
-/// focused first (`focusHistoryID` 0 = currently focused; negative = unknown).
-fn parse_clients(json: &str) -> Result<Vec<(TopWindow, String)>, String> {
+/// focused first. `focusHistoryID` 0 only means *most recently* focused (it
+/// stays 0 when no window has focus), so the focused flag comes from the
+/// `j/activewindow` address when available.
+fn parse_clients(
+	json: &str,
+	active_address: Option<&str>,
+) -> Result<Vec<(TopWindow, String)>, String> {
 	let mut clients: Vec<Client> =
 		serde_json::from_str(json).map_err(|e| format!("unexpected clients JSON: {e}"))?;
 
@@ -154,10 +186,14 @@ fn parse_clients(json: &str) -> Result<Vec<(TopWindow, String)>, String> {
 				String::new()
 			};
 			let window = TopWindow {
+				stable_key: address_key(&client.address),
 				app_id,
 				instance,
 				title: client.title,
-				focused: client.focus_history_id == Some(0),
+				focused: match active_address {
+					Some(active) => client.address == active,
+					None => client.focus_history_id == Some(0),
+				},
 			};
 			(window, client.address)
 		})
@@ -206,7 +242,17 @@ pub fn try_focus(spec: &MatchSpec, dry_run: bool) -> FocusAttempt {
 		Err(IpcError::Connect(msg)) => return FocusAttempt::Unavailable(msg),
 		Err(IpcError::Io(msg)) => return FocusAttempt::Failed(format!("clients request: {msg}")),
 	};
-	let windows = match parse_clients(&reply) {
+	let active = match request(&socket, "j/activewindow", deadline) {
+		Ok(reply) => active_window_address(&reply),
+		Err(e) => {
+			log::debug!(
+				"hyprland: activewindow probe failed ({}); falling back to focusHistoryID",
+				e.message()
+			);
+			None
+		}
+	};
+	let windows = match parse_clients(&reply, active.as_deref()) {
 		Ok(windows) => windows,
 		Err(msg) => return FocusAttempt::Failed(msg),
 	};
@@ -348,8 +394,41 @@ mod tests {
 	]"#;
 
 	#[test]
+	fn active_window_address_parsing() {
+		assert_eq!(active_window_address("{}"), None);
+		assert_eq!(active_window_address("unknown request"), None);
+		assert_eq!(
+			active_window_address(r#"{"address": "0x55e3a2b4c1d0", "class": "firefox"}"#),
+			Some("0x55e3a2b4c1d0".to_owned())
+		);
+	}
+
+	#[test]
+	fn parse_clients_focus_from_active_address() {
+		let windows =
+			parse_clients(CLIENTS_SAMPLE, Some("0x55e3a2b4c1d0")).expect("sample must parse");
+		let focused: Vec<&str> = windows
+			.iter()
+			.filter(|(w, _)| w.focused)
+			.map(|(_, a)| a.as_str())
+			.collect();
+		assert_eq!(
+			focused,
+			vec!["0x55e3a2b4c1d0"],
+			"only the active window is focused, not focusHistoryID 0"
+		);
+	}
+
+	#[test]
+	fn stable_keys_from_addresses() {
+		let windows = parse_clients(CLIENTS_SAMPLE, None).expect("sample must parse");
+		assert_eq!(windows[0].0.stable_key, 0x55e3a2b4c2e0);
+		assert_eq!(windows[1].0.stable_key, 0x55e3a2b4c1d0);
+	}
+
+	#[test]
 	fn parse_clients_sample() {
-		let windows = parse_clients(CLIENTS_SAMPLE).expect("sample must parse");
+		let windows = parse_clients(CLIENTS_SAMPLE, None).expect("sample must parse");
 		assert_eq!(windows.len(), 3, "unmapped client must be skipped");
 
 		// Sorted most-recently-used first: focusHistoryID 0, 1, then negative last.
@@ -382,8 +461,8 @@ mod tests {
 
 	#[test]
 	fn parse_clients_rejects_garbage() {
-		assert!(parse_clients("unknown request").is_err());
-		assert!(parse_clients("{}").is_err());
+		assert!(parse_clients("unknown request", None).is_err());
+		assert!(parse_clients("{}", None).is_err());
 	}
 
 	#[test]

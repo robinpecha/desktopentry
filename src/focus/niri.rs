@@ -17,6 +17,24 @@ const TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Guards against unbounded buffering if the peer streams data without a newline.
 const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 
+enum IpcError {
+	/// Could not reach the socket at all — the backend is not applicable.
+	Connect(String),
+	/// Post-connect I/O failure or timeout — the compositor exists but is
+	/// unhealthy, so a "no window" conclusion would be unsafe.
+	Io(String),
+	/// The peer speaks a different protocol shape — fall through to other tiers.
+	Protocol(String),
+}
+
+impl IpcError {
+	fn message(self) -> String {
+		match self {
+			IpcError::Connect(m) | IpcError::Io(m) | IpcError::Protocol(m) => m,
+		}
+	}
+}
+
 pub fn try_focus(spec: &MatchSpec, dry_run: bool) -> FocusAttempt {
 	let socket_path = match std::env::var("NIRI_SOCKET") {
 		Ok(path) if !path.is_empty() => path,
@@ -31,7 +49,11 @@ fn try_focus_at(socket_path: &str, spec: &MatchSpec, dry_run: bool) -> FocusAtte
 
 	let payload = match request(socket_path, &windows_request(), deadline) {
 		Ok(payload) => payload,
-		Err(reason) => return FocusAttempt::Unavailable(format!("Windows request: {reason}")),
+		Err(IpcError::Io(reason)) => {
+			// niri is reachable but wedged — windows may well exist.
+			return FocusAttempt::Failed(format!("Windows request: {reason}"));
+		}
+		Err(e) => return FocusAttempt::Unavailable(format!("Windows request: {}", e.message())),
 	};
 	let (ids, windows) = match parse_windows(&payload) {
 		Ok(parsed) => parsed,
@@ -55,7 +77,7 @@ fn try_focus_at(socket_path: &str, spec: &MatchSpec, dry_run: bool) -> FocusAtte
 
 	match request(socket_path, &focus_window_request(ids[index]), deadline) {
 		Ok(_) => FocusAttempt::Focused(matching::describe(&windows[index])),
-		Err(reason) => FocusAttempt::Failed(format!("FocusWindow action: {reason}")),
+		Err(e) => FocusAttempt::Failed(format!("FocusWindow action: {}", e.message())),
 	}
 }
 
@@ -69,21 +91,21 @@ fn focus_window_request(id: u64) -> String {
 
 /// One IPC round trip: connect, send one request line, read one reply line,
 /// unwrap the `Ok`/`Err` envelope and return the `Ok` payload.
-fn request(socket_path: &str, request: &str, deadline: Instant) -> Result<Value, String> {
-	let mut stream =
-		UnixStream::connect(socket_path).map_err(|e| format!("connect {socket_path}: {e}"))?;
+fn request(socket_path: &str, request: &str, deadline: Instant) -> Result<Value, IpcError> {
+	let mut stream = super::connect_unix_with_deadline(std::path::Path::new(socket_path), deadline)
+		.map_err(IpcError::Connect)?;
 	stream
-		.set_write_timeout(Some(remaining(deadline)?))
-		.map_err(|e| format!("set write timeout: {e}"))?;
+		.set_write_timeout(Some(remaining(deadline).map_err(IpcError::Io)?))
+		.map_err(|e| IpcError::Io(format!("set write timeout: {e}")))?;
 	stream
 		.write_all(request.as_bytes())
 		.and_then(|()| stream.write_all(b"\n"))
 		.and_then(|()| stream.flush())
-		.map_err(|e| format!("write request: {e}"))?;
+		.map_err(|e| IpcError::Io(format!("write request: {e}")))?;
 	// Signal end-of-requests so niri replies and closes promptly.
 	let _ = stream.shutdown(Shutdown::Write);
-	let line = read_reply_line(&mut stream, deadline)?;
-	parse_reply(&line)
+	let line = read_reply_line(&mut stream, deadline).map_err(IpcError::Io)?;
+	parse_reply(&line).map_err(IpcError::Protocol)
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, String> {
@@ -150,10 +172,12 @@ fn parse_reply(line: &str) -> Result<Value, String> {
 		.ok_or_else(|| format!("unexpected reply shape: {}", snippet(line)))
 }
 
-/// Extract windows from a `Windows` response payload: the focused window first,
-/// the rest in server order. Unknown fields are ignored; null `title`/`app_id`
-/// become empty strings; entries without a numeric `id` are skipped since they
-/// could not be activated anyway.
+/// Extract windows from a `Windows` response payload, most recently used first
+/// (`focus_timestamp` descending where present — niri >= 26.04 — with the
+/// focused window forced to the front as a fallback for older versions).
+/// Unknown fields are ignored; null `title`/`app_id` become empty strings;
+/// entries without a numeric `id` are skipped since they could not be
+/// activated anyway.
 fn parse_windows(payload: &Value) -> Result<(Vec<u64>, Vec<TopWindow>), String> {
 	let Some(entries) = payload.get("Windows").and_then(Value::as_array) else {
 		return Err(format!(
@@ -161,8 +185,7 @@ fn parse_windows(payload: &Value) -> Result<(Vec<u64>, Vec<TopWindow>), String> 
 			snippet(&payload.to_string())
 		));
 	};
-	let mut ids = Vec::with_capacity(entries.len());
-	let mut windows = Vec::with_capacity(entries.len());
+	let mut items: Vec<(u64, TopWindow, Option<(u64, u64)>)> = Vec::with_capacity(entries.len());
 	for entry in entries {
 		let Some(id) = entry.get("id").and_then(Value::as_u64) else {
 			log::debug!(
@@ -178,7 +201,15 @@ fn parse_windows(payload: &Value) -> Result<(Vec<u64>, Vec<TopWindow>), String> 
 				.unwrap_or_default()
 				.to_owned()
 		};
+		// niri-ipc Timestamp serializes as { "secs": u64, "nanos": u32 }.
+		let timestamp = entry.get("focus_timestamp").and_then(|value| {
+			Some((
+				value.get("secs")?.as_u64()?,
+				value.get("nanos")?.as_u64().unwrap_or(0),
+			))
+		});
 		let window = TopWindow {
+			stable_key: id,
 			app_id: text("app_id"),
 			instance: String::new(),
 			title: text("title"),
@@ -187,15 +218,23 @@ fn parse_windows(payload: &Value) -> Result<(Vec<u64>, Vec<TopWindow>), String> 
 				.and_then(Value::as_bool)
 				.unwrap_or(false),
 		};
-		if window.focused {
-			ids.insert(0, id);
-			windows.insert(0, window);
-		} else {
-			ids.push(id);
-			windows.push(window);
-		}
+		items.push((id, window, timestamp));
 	}
-	Ok((ids, windows))
+	// Stable sort: newest focus first, timestamp-less entries last in server order.
+	items.sort_by(|a, b| match (&a.2, &b.2) {
+		(Some(x), Some(y)) => y.cmp(x),
+		(Some(_), None) => std::cmp::Ordering::Less,
+		(None, Some(_)) => std::cmp::Ordering::Greater,
+		(None, None) => std::cmp::Ordering::Equal,
+	});
+	if let Some(position) = items.iter().position(|(_, window, _)| window.focused) {
+		let item = items.remove(position);
+		items.insert(0, item);
+	}
+	Ok(items
+		.into_iter()
+		.map(|(id, window, _)| (id, window))
+		.unzip())
 }
 
 fn snippet(text: &str) -> String {
@@ -356,6 +395,23 @@ mod tests {
 			_ => panic!("expected Failed"),
 		}
 		let _ = std::fs::remove_file(&path);
+	}
+
+	#[test]
+	fn windows_are_mru_ordered_by_focus_timestamp() {
+		let payload = serde_json::json!({ "Windows": [
+			{ "id": 1, "title": "old", "app_id": "a", "is_focused": false,
+				"focus_timestamp": { "secs": 100, "nanos": 0 } },
+			{ "id": 2, "title": "newest", "app_id": "b", "is_focused": true,
+				"focus_timestamp": { "secs": 300, "nanos": 5 } },
+			{ "id": 3, "title": "middle", "app_id": "c", "is_focused": false,
+				"focus_timestamp": { "secs": 200, "nanos": 0 } },
+			{ "id": 4, "title": "no timestamp", "app_id": "d", "is_focused": false },
+		]});
+		let (ids, windows) = parse_windows(&payload).unwrap();
+		assert_eq!(ids, vec![2, 3, 1, 4]);
+		assert!(windows[0].focused);
+		assert_eq!(windows[0].stable_key, 2);
 	}
 
 	#[test]

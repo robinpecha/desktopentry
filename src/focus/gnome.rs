@@ -112,6 +112,7 @@ fn parse_window_list(json: &str) -> Result<Vec<ListedWindow>, serde_json::Error>
 			id: raw.id,
 			has_title: raw.title.is_some(),
 			window: TopWindow {
+				stable_key: raw.id,
 				app_id: raw.wm_class.unwrap_or_default(),
 				instance: raw.wm_class_instance.unwrap_or_default(),
 				title: raw.title.unwrap_or_default(),
@@ -392,12 +393,14 @@ mod tests {
 	fn dry_run_report_format() {
 		let windows = vec![
 			TopWindow {
+				stable_key: 1,
 				app_id: "firefox".to_owned(),
 				instance: "Navigator".to_owned(),
 				title: "one".to_owned(),
 				focused: false,
 			},
 			TopWindow {
+				stable_key: 2,
 				app_id: "code".to_owned(),
 				instance: "code".to_owned(),
 				title: "two".to_owned(),

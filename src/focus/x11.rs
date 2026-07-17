@@ -7,7 +7,7 @@
 //! unminimize and switch workspaces instead of just flagging demands-attention.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -25,6 +25,13 @@ use super::FocusAttempt;
 use super::matching::{self, MatchSpec, TopWindow};
 
 const X_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Worker/caller handshake: the abandoned worker must never activate a window
+/// after the caller has already reported the attempt as timed out (the caller
+/// may launch the app in response, and a late activation would steal focus).
+const STAGE_LISTING: u8 = 0;
+const STAGE_ACTIVATING: u8 = 1;
+const STAGE_ABANDONED: u8 = 2;
 
 x11rb::atom_manager! {
 	Atoms:
@@ -48,23 +55,34 @@ pub fn try_focus(spec: &MatchSpec, dry_run: bool) -> FocusAttempt {
 	// RustConnection's blocking reads have no deadline, so run the whole X session on
 	// a helper thread bounded by recv_timeout; a wedged server only leaks the thread.
 	let spec = spec.clone();
-	let activating = Arc::new(AtomicBool::new(false));
-	let activating_seen = Arc::clone(&activating);
+	let stage = Arc::new(AtomicU8::new(STAGE_LISTING));
+	let stage_seen = Arc::clone(&stage);
 	let (tx, rx) = mpsc::channel();
 	std::thread::spawn(move || {
-		let _ = tx.send(run(&spec, dry_run, &activating));
+		let _ = tx.send(run(&spec, dry_run, &stage));
 	});
 	match rx.recv_timeout(X_TIMEOUT) {
 		Ok(attempt) => attempt,
-		// A timeout after activation started means the window likely exists.
-		Err(_) if activating_seen.load(Ordering::Relaxed) => {
-			FocusAttempt::Failed("timed out waiting for the X server during activation".to_owned())
+		Err(_) => {
+			// Mark the attempt abandoned; if the worker already won the race into
+			// the activation stage, the window likely exists (and may yet get
+			// focused), so the caller must not launch a duplicate.
+			match stage_seen.compare_exchange(
+				STAGE_LISTING,
+				STAGE_ABANDONED,
+				Ordering::AcqRel,
+				Ordering::Acquire,
+			) {
+				Ok(_) => FocusAttempt::Unavailable("X server did not respond within 3s".to_owned()),
+				Err(_) => FocusAttempt::Failed(
+					"timed out waiting for the X server during activation".to_owned(),
+				),
+			}
 		}
-		Err(_) => FocusAttempt::Unavailable("X server did not respond within 3s".to_owned()),
 	}
 }
 
-fn run(spec: &MatchSpec, dry_run: bool, activating: &AtomicBool) -> FocusAttempt {
+fn run(spec: &MatchSpec, dry_run: bool, stage: &AtomicU8) -> FocusAttempt {
 	let (conn, _screen) = match x11rb::connect(None) {
 		Ok(connected) => connected,
 		Err(error) => {
@@ -116,7 +134,18 @@ fn run(spec: &MatchSpec, dry_run: bool, activating: &AtomicBool) -> FocusAttempt
 		return FocusAttempt::Focused(lines.join("\n"));
 	}
 
-	activating.store(true, Ordering::Relaxed);
+	// A worker abandoned by the caller must stop before touching desktop state.
+	if stage
+		.compare_exchange(
+			STAGE_LISTING,
+			STAGE_ACTIVATING,
+			Ordering::AcqRel,
+			Ordering::Acquire,
+		)
+		.is_err()
+	{
+		return FocusAttempt::Failed("attempt was abandoned before activation".to_owned());
+	}
 	let handle = &handles[picked];
 	log::debug!("x11: activating window 0x{:x}", handle.id);
 	match activate(&conn, &atoms, handle.id, handle.root) {
@@ -202,6 +231,7 @@ fn list_windows(
 				None => (String::new(), String::new()),
 			};
 			windows.push(TopWindow {
+				stable_key: u64::from(id),
 				app_id,
 				instance,
 				title: decode_title(&net_name, &wm_name),

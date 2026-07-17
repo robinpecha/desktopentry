@@ -9,7 +9,7 @@
 //! focuses. All three globals are hidden from sandboxed (e.g. Flatpak) clients.
 
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::{
 	self, ZcosmicToplevelHandleV1,
@@ -91,11 +91,12 @@ fn dry_run_report(windows: &[TopWindow], best: usize) -> String {
 /// blocked on a dead session and costs nothing).
 pub fn try_focus(spec: &MatchSpec, dry_run: bool) -> FocusAttempt {
 	let spec = spec.clone();
+	let deadline = Instant::now() + TIMEOUT;
 	let (tx, rx) = mpsc::channel();
 	let worker = std::thread::Builder::new()
 		.name("cosmic-focus".to_owned())
 		.spawn(move || {
-			let _ = tx.send(run(&spec, dry_run));
+			let _ = tx.send(run(&spec, dry_run, deadline));
 		});
 	if let Err(e) = worker {
 		return FocusAttempt::Failed(format!("cannot spawn worker thread: {e}"));
@@ -106,7 +107,7 @@ pub fn try_focus(spec: &MatchSpec, dry_run: bool) -> FocusAttempt {
 	}
 }
 
-fn run(spec: &MatchSpec, dry_run: bool) -> FocusAttempt {
+fn run(spec: &MatchSpec, dry_run: bool, deadline: Instant) -> FocusAttempt {
 	let conn = match Connection::connect_to_env() {
 		Ok(conn) => conn,
 		Err(e) => return FocusAttempt::Unavailable(format!("cannot connect to Wayland: {e}")),
@@ -161,7 +162,11 @@ fn run(spec: &MatchSpec, dry_run: bool) -> FocusAttempt {
 	let live: Vec<&Entry> = state.entries.iter().filter(|e| !e.closed).collect();
 	let windows: Vec<TopWindow> = live
 		.iter()
-		.map(|entry| TopWindow {
+		.enumerate()
+		.map(|(index, entry)| TopWindow {
+			// No stable window id in the protocol; the announce position is a
+			// consistent-enough proxy to keep cycling stable across presses.
+			stable_key: index as u64,
 			app_id: entry.app_id.clone(),
 			instance: String::new(),
 			title: entry.title.clone(),
@@ -192,6 +197,12 @@ fn run(spec: &MatchSpec, dry_run: bool) -> FocusAttempt {
 		return FocusAttempt::Failed("matched window vanished during state query".to_owned());
 	};
 
+	// The caller abandons this worker at the deadline and may launch the app in
+	// response; a late activation after that point would steal focus, so the only
+	// side-effecting request must not be sent once the budget is exhausted.
+	if Instant::now() >= deadline {
+		return FocusAttempt::Failed("timed out before activation; not activating late".to_owned());
+	}
 	manager.activate(cosmic, &seat);
 	match queue.roundtrip(&mut state) {
 		Ok(_) => FocusAttempt::Focused(matching::describe(&windows[best])),
@@ -382,12 +393,14 @@ mod tests {
 	fn dry_run_report_format() {
 		let windows = [
 			TopWindow {
+				stable_key: 0,
 				app_id: "firefox".to_owned(),
 				instance: String::new(),
 				title: "Page".to_owned(),
 				focused: false,
 			},
 			TopWindow {
+				stable_key: 1,
 				app_id: "org.gnome.Calculator".to_owned(),
 				instance: String::new(),
 				title: "Calculator".to_owned(),

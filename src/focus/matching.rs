@@ -25,6 +25,10 @@ pub struct MatchSpec {
 /// since [`pick`] prefers the first best match and cycles in list order.
 #[derive(Clone, Debug)]
 pub struct TopWindow {
+	/// Backend-stable identity (window id, address, handle sequence). Only used
+	/// to give cycling an order that doesn't change between presses; it does not
+	/// need to be meaningful across sessions.
+	pub stable_key: u64,
 	pub app_id: String,
 	pub instance: String,
 	pub title: String,
@@ -176,7 +180,10 @@ fn contains_ci(haystack: &str, needle: &str) -> bool {
 
 /// Pick the window to focus: the first window with the best (candidate priority,
 /// match quality) score. If cycling is enabled and one of the equally-matching
-/// windows is already focused, pick the next one in list order instead.
+/// windows is already focused, pick the next one in `stable_key` order instead —
+/// list order changes between presses on MRU-ordered backends (the activated
+/// window jumps to the front), which would make list-order cycling ping-pong
+/// between the two most recent windows and never reach a third.
 pub fn pick(windows: &[TopWindow], spec: &MatchSpec) -> Option<usize> {
 	const NO_SCORE: u32 = u32::MAX;
 
@@ -211,8 +218,11 @@ pub fn pick(windows: &[TopWindow], spec: &MatchSpec) -> Option<usize> {
 	let matches: Vec<usize> = (0..windows.len()).filter(|&i| scores[i] == best).collect();
 
 	if spec.cycle && matches.len() > 1 {
-		if let Some(position) = matches.iter().position(|&i| windows[i].focused) {
-			return Some(matches[(position + 1) % matches.len()]);
+		if let Some(focused) = matches.iter().find(|&&i| windows[i].focused) {
+			let mut order = matches.clone();
+			order.sort_by_key(|&i| windows[i].stable_key);
+			let position = order.iter().position(|i| i == focused).unwrap_or(0);
+			return Some(order[(position + 1) % order.len()]);
 		}
 	}
 
@@ -240,11 +250,21 @@ mod tests {
 
 	fn window(app_id: &str, instance: &str, title: &str, focused: bool) -> TopWindow {
 		TopWindow {
+			// Distinct, list-order-aligned keys are assigned by spec()/pick() callers
+			// via with_keys(); tests that don't care use 0.
+			stable_key: 0,
 			app_id: app_id.to_owned(),
 			instance: instance.to_owned(),
 			title: title.to_owned(),
 			focused,
 		}
+	}
+
+	fn with_keys(mut windows: Vec<TopWindow>) -> Vec<TopWindow> {
+		for (i, window) in windows.iter_mut().enumerate() {
+			window.stable_key = i as u64 + 1;
+		}
+		windows
 	}
 
 	fn spec(candidates: &[&str]) -> MatchSpec {
@@ -308,18 +328,45 @@ mod tests {
 
 	#[test]
 	fn pick_cycles_when_focused() {
-		let windows = [
+		let windows = with_keys(vec![
 			window("firefox", "Navigator", "one", false),
 			window("firefox", "Navigator", "two", true),
 			window("firefox", "Navigator", "three", false),
-		];
+		]);
 		assert_eq!(pick(&windows, &spec(&["firefox"])), Some(2));
-		let windows = [
+		let windows = with_keys(vec![
 			window("firefox", "Navigator", "one", false),
 			window("firefox", "Navigator", "two", false),
 			window("firefox", "Navigator", "three", true),
-		];
+		]);
 		assert_eq!(pick(&windows, &spec(&["firefox"])), Some(0));
+	}
+
+	#[test]
+	fn pick_cycles_all_windows_under_mru_reordering() {
+		// MRU-first backends re-sort the freshly activated window to the front of
+		// the list on the next press; cycling must still visit every window.
+		let mru = |keys: &[u64], focused_key: u64| -> Vec<TopWindow> {
+			keys.iter()
+				.map(|&k| TopWindow {
+					stable_key: k,
+					app_id: "firefox".to_owned(),
+					instance: String::new(),
+					title: format!("w{k}"),
+					focused: k == focused_key,
+				})
+				.collect()
+		};
+		let s = spec(&["firefox"]);
+		// Press 1: window 1 focused and topmost.
+		let windows = mru(&[1, 2, 3], 1);
+		assert_eq!(windows[pick(&windows, &s).unwrap()].stable_key, 2);
+		// Press 2: window 2 was activated, so it is now focused and topmost.
+		let windows = mru(&[2, 1, 3], 2);
+		assert_eq!(windows[pick(&windows, &s).unwrap()].stable_key, 3);
+		// Press 3: window 3 focused and topmost; the cycle wraps back to 1.
+		let windows = mru(&[3, 2, 1], 3);
+		assert_eq!(windows[pick(&windows, &s).unwrap()].stable_key, 1);
 	}
 
 	#[test]

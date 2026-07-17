@@ -140,29 +140,42 @@ impl Action for FocusOrLaunchAction {
 	}
 
 	async fn key_up(&self, instance: &Instance, settings: &Self::Settings) -> OpenActionResult<()> {
-		use std::sync::atomic::{AtomicBool, Ordering};
-
 		let Some(app_path) = settings.app.clone().filter(|s| !s.is_empty()) else {
 			return instance.show_alert().await;
 		};
 
-		// One attempt at a time: a second press while a slow compositor is still
-		// being queried would race the first (and double-cycle).
-		static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-		if IN_FLIGHT.swap(true, Ordering::AcqRel) {
-			log::debug!("Focus attempt already in flight; ignoring key press");
-			return Ok(());
+		// One attempt per key at a time: a second press while a slow compositor is
+		// still being queried would race the first (and double-cycle). Keyed by
+		// instance so one slow button never blocks the others; the guard's Drop
+		// releases the key on every exit path, including panics in the task.
+		static IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+			std::sync::LazyLock::new(Default::default);
+		struct InFlightGuard(String);
+		impl Drop for InFlightGuard {
+			fn drop(&mut self) {
+				if let Ok(mut in_flight) = IN_FLIGHT.lock() {
+					in_flight.remove(&self.0);
+				}
+			}
 		}
+		{
+			let mut in_flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+			if !in_flight.insert(instance.instance_id.clone()) {
+				log::debug!("Focus attempt already in flight for this key; ignoring press");
+				return Ok(());
+			}
+		}
+		let guard = InFlightGuard(instance.instance_id.clone());
 
 		// Run detached so a slow backend cannot stall the plugin's serial event
 		// loop; desktop-entry parsing, backend IPC and launching are all blocking,
 		// so they run on the blocking pool.
 		let Some(instance) = get_instance(instance.instance_id.clone()).await else {
-			IN_FLIGHT.store(false, Ordering::Release);
 			return Ok(());
 		};
 		let settings = settings.clone();
 		tokio::spawn(async move {
+			let _guard = guard;
 			let attempt = tokio::task::spawn_blocking(move || {
 				let spec = settings.match_spec(&app_path);
 				let attempt = focus::focus_window(&spec, false);
@@ -181,7 +194,6 @@ impl Action for FocusOrLaunchAction {
 			})
 			.await
 			.unwrap_or_else(|e| FocusAttempt::Failed(format!("focus task panicked: {e}")));
-			IN_FLIGHT.store(false, Ordering::Release);
 
 			let feedback = match attempt {
 				FocusAttempt::Focused(description) => {
@@ -425,6 +437,7 @@ fn focus_test(args: &[String]) {
 	let app_path = if Path::new(&target).is_file() {
 		Some(target.clone())
 	} else {
+		let bare = target.strip_suffix(".desktop").unwrap_or(&target);
 		get_installed_apps()
 			.into_iter()
 			.find(|app| {
@@ -432,7 +445,7 @@ fn focus_test(args: &[String]) {
 					|| Path::new(&app.path)
 						.file_stem()
 						.and_then(|s| s.to_str())
-						.is_some_and(|stem| stem.eq_ignore_ascii_case(&target))
+						.is_some_and(|stem| stem.eq_ignore_ascii_case(bare))
 			})
 			.map(|app| app.path)
 	};

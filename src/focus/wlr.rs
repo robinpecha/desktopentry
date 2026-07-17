@@ -174,12 +174,14 @@ fn roundtrip(
 		if state.pending_syncs == 0 {
 			return Ok(());
 		}
-		if Instant::now() >= deadline {
-			return Err("timed out waiting for the compositor".to_owned());
-		}
+		// Flush before the deadline check: even on a timed-out roundtrip every
+		// queued request (in particular a pending activate) must reach the wire.
 		queue
 			.flush()
 			.map_err(|e| format!("wayland flush error: {e}"))?;
+		if Instant::now() >= deadline {
+			return Err("timed out waiting for the compositor".to_owned());
+		}
 		// `prepare_read` returns None when events are already queued; loop dispatches them.
 		if let Some(guard) = queue.prepare_read() {
 			match guard.read() {
@@ -202,10 +204,25 @@ fn dry_run_report(windows: &[TopWindow], picked: usize) -> String {
 }
 
 pub fn try_focus(spec: &MatchSpec, dry_run: bool) -> FocusAttempt {
-	let conn = match Connection::connect_to_env() {
-		Ok(conn) => conn,
-		Err(e) => {
-			return FocusAttempt::Unavailable(format!("cannot connect to wayland display: {e}"));
+	// connect_to_env has no timeout of its own; a wedged compositor socket must
+	// not hang the key handler, so connect on a sacrificial thread.
+	let conn = {
+		let (tx, rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let _ = tx.send(Connection::connect_to_env());
+		});
+		match rx.recv_timeout(TIMEOUT) {
+			Ok(Ok(conn)) => conn,
+			Ok(Err(e)) => {
+				return FocusAttempt::Unavailable(format!(
+					"cannot connect to wayland display: {e}"
+				));
+			}
+			Err(_) => {
+				return FocusAttempt::Unavailable(
+					"timed out connecting to the wayland display".to_owned(),
+				);
+			}
 		}
 	};
 	let mut queue = conn.new_event_queue();
@@ -244,10 +261,15 @@ pub fn try_focus(spec: &MatchSpec, dry_run: bool) -> FocusAttempt {
 		.toplevels
 		.iter()
 		.filter(|(_, t)| !t.closed)
-		.map(|(handle, t)| {
+		.enumerate()
+		.map(|(index, (handle, t))| {
 			(
 				handle.clone(),
 				TopWindow {
+					// The protocol has no stable window id; the announce position
+					// is the best proxy (compositors announce their toplevel list
+					// in a consistent order), keeping cycling stable across presses.
+					stable_key: index as u64,
 					app_id: t.app_id.clone(),
 					instance: String::new(),
 					title: t.title.clone(),
@@ -273,8 +295,11 @@ pub fn try_focus(spec: &MatchSpec, dry_run: bool) -> FocusAttempt {
 	// sway, Hyprland, Wayfire and labwc honor this unconditionally (it bypasses
 	// their focus-on-activate settings), but river >= 0.4 registers no handler
 	// for it and silently ignores it — a Focused result there is optimistic.
+	// Give the confirmation roundtrip a small budget of its own so a listing
+	// that consumed the whole allowance cannot starve the activate flush.
 	handles[picked].activate(&seat);
-	match roundtrip(&conn, &mut queue, &mut state, deadline) {
+	let activate_deadline = deadline.max(Instant::now() + Duration::from_millis(500));
+	match roundtrip(&conn, &mut queue, &mut state, activate_deadline) {
 		Ok(()) => FocusAttempt::Focused(matching::describe(&windows[picked])),
 		Err(reason) => FocusAttempt::Failed(format!("activate failed: {reason}")),
 	}
@@ -309,12 +334,14 @@ mod tests {
 	fn dry_run_report_lists_all_windows() {
 		let windows = [
 			TopWindow {
+				stable_key: 0,
 				app_id: "firefox".to_owned(),
 				instance: String::new(),
 				title: "a page".to_owned(),
 				focused: false,
 			},
 			TopWindow {
+				stable_key: 1,
 				app_id: "kitty".to_owned(),
 				instance: String::new(),
 				title: "shell".to_owned(),

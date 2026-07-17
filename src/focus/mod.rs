@@ -24,6 +24,26 @@ mod x11;
 
 use matching::MatchSpec;
 
+/// `UnixStream::connect` has no timeout, so run it on a sacrificial thread and
+/// give up at `deadline`. An abandoned thread at worst leaks one connected
+/// socket that is closed on drop — no request has been written yet.
+pub(crate) fn connect_unix_with_deadline(
+	path: &std::path::Path,
+	deadline: std::time::Instant,
+) -> Result<std::os::unix::net::UnixStream, String> {
+	let (tx, rx) = std::sync::mpsc::channel();
+	let path_buf = path.to_path_buf();
+	std::thread::spawn(move || {
+		let _ = tx.send(std::os::unix::net::UnixStream::connect(&path_buf));
+	});
+	let left = deadline.saturating_duration_since(std::time::Instant::now());
+	match rx.recv_timeout(left) {
+		Ok(Ok(stream)) => Ok(stream),
+		Ok(Err(error)) => Err(format!("connect {}: {error}", path.display())),
+		Err(_) => Err(format!("connect {}: timed out", path.display())),
+	}
+}
+
 pub enum FocusAttempt {
 	/// Backend not applicable or not reachable in this session — try the next tier.
 	Unavailable(String),

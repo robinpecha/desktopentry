@@ -342,8 +342,8 @@ struct KwinWindow {
 }
 
 /// Parse the list script's JSON. KWin gives no MRU/stacking order, so at
-/// least surface the active window first — `pick` prefers earlier windows
-/// and cycles in list order.
+/// least surface the active window first — `pick` prefers earlier windows;
+/// cycling order comes from the stable key, not the list order.
 fn parse_window_list(payload: &str) -> Result<Vec<KwinWindow>, String> {
 	let mut windows: Vec<KwinWindow> = serde_json::from_str(payload)
 		.map_err(|err| format!("cannot parse window list JSON: {err}"))?;
@@ -353,6 +353,14 @@ fn parse_window_list(payload: &str) -> Result<Vec<KwinWindow>, String> {
 
 fn to_top_window(window: &KwinWindow) -> TopWindow {
 	TopWindow {
+		// internalId is a UUID string; a deterministic hash of it is stable
+		// across presses, which is all cycling needs.
+		stable_key: {
+			use std::hash::{Hash, Hasher};
+			let mut hasher = std::collections::hash_map::DefaultHasher::new();
+			window.internal_id.hash(&mut hasher);
+			hasher.finish()
+		},
 		app_id: window.resource_class.clone(),
 		instance: window.resource_name.clone(),
 		title: window.caption.clone(),
